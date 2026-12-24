@@ -5,11 +5,12 @@
 //! wraps: collection configs, vector locations, metadata, payloads, recovery,
 //! allocation state and caller-managed audit logs.
 
+use std::convert::Infallible;
 use std::path::Path;
 
 use byteorder::BigEndian;
 use heed::types::{SerdeJson, Str, U64};
-use heed::{Database, Env, EnvOpenOptions};
+use heed::{CommitOrAbort, Env, EnvOpenOptions};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
@@ -94,6 +95,19 @@ pub(crate) enum Recovery {
     Remove,
 }
 
+type Database<K, V> = heed::Database<'static, K, V>;
+
+/// Every named table, as created inside the opening transaction.
+type Tables<'t> = (
+    heed::Database<'t, Str, SerdeJson<CollectionConfig>>,
+    heed::Database<'t, U64<BigEndian>, SerdeJson<VectorMeta>>,
+    heed::Database<'t, U64<BigEndian>, SerdeJson<serde_json::Value>>,
+    heed::Database<'t, U64<BigEndian>, SerdeJson<Operation>>,
+    heed::Database<'t, Str, U64<BigEndian>>,
+    heed::Database<'t, U64<BigEndian>, SerdeJson<Vec<f32>>>,
+    heed::Database<'t, Str, SerdeJson<Recovery>>,
+);
+
 /// Exclusively opened LMDB substrate. Prefer `VectorDb` for transactional writes.
 pub struct KvEngine {
     env: Env,
@@ -156,37 +170,53 @@ impl KvEngine {
                 .open(path)?
         };
 
-        let mut wtxn = env.write_txn()?;
-        let collections = env.create_database(&mut wtxn, Some("collections"))?;
-        let vectors = env.create_database(&mut wtxn, Some("vectors"))?;
-        let metadata = env.create_database(&mut wtxn, Some("metadata"))?;
-        let logs = env.create_database(&mut wtxn, Some("logs"))?;
-        let state: Database<Str, U64<BigEndian>> = env.create_database(&mut wtxn, Some("state"))?;
-        let _payloads: Database<U64<BigEndian>, SerdeJson<Vec<f32>>> =
-            env.create_database(&mut wtxn, Some("payloads"))?;
-        let _pending: Database<Str, SerdeJson<Recovery>> =
-            env.create_database(&mut wtxn, Some("pending"))?;
-        match state.get(&wtxn, "format")? {
-            None => {
-                if !collections.is_empty(&wtxn)?
-                    || !vectors.is_empty(&wtxn)?
-                    || !metadata.is_empty(&wtxn)?
-                    || !logs.is_empty(&wtxn)?
-                {
-                    return Err(Error::Corrupt(
-                        "legacy pre-alpha database; export with its original revision first".into(),
-                    ));
+        // All tables are created, and the format is checked, in one transaction:
+        // any error leaves the environment unchanged.
+        let wtxn = env.write_txn()?;
+        let opened = env.create_databases_and_commit(wtxn, |opener, wtxn| -> Result<_> {
+            let collections = opener.create_database(wtxn, Some("collections"))?;
+            let vectors = opener.create_database(wtxn, Some("vectors"))?;
+            let metadata = opener.create_database(wtxn, Some("metadata"))?;
+            let logs = opener.create_database(wtxn, Some("logs"))?;
+            let state = opener.create_database(wtxn, Some("state"))?;
+            let payloads = opener.create_database(wtxn, Some("payloads"))?;
+            let pending = opener.create_database(wtxn, Some("pending"))?;
+            let tables: Tables<'_> = (
+                collections,
+                vectors,
+                metadata,
+                logs,
+                state,
+                payloads,
+                pending,
+            );
+            match state.get(wtxn, "format")? {
+                None => {
+                    if !collections.is_empty(wtxn)?
+                        || !vectors.is_empty(wtxn)?
+                        || !metadata.is_empty(wtxn)?
+                        || !logs.is_empty(wtxn)?
+                    {
+                        return Err(Error::Corrupt(
+                            "legacy pre-alpha database; export with its original revision first"
+                                .into(),
+                        ));
+                    }
+                    state.put(wtxn, "format", &2)?;
                 }
-                state.put(&mut wtxn, "format", &2)?;
+                Some(2) => {}
+                Some(version) => {
+                    return Err(Error::Corrupt(format!(
+                        "unsupported database format {version}"
+                    )));
+                }
             }
-            Some(2) => {}
-            Some(version) => {
-                return Err(Error::Corrupt(format!(
-                    "unsupported database format {version}"
-                )));
-            }
-        }
-        wtxn.commit()?;
+            Ok(CommitOrAbort::<_, Infallible>::Commit(tables))
+        })?;
+        let (collections, vectors, metadata, logs, state, _payloads, _pending) = match opened {
+            CommitOrAbort::Commit(tables) => tables,
+            CommitOrAbort::Abort(never) => match never {},
+        };
 
         Ok(Self {
             env,
