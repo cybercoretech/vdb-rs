@@ -268,14 +268,14 @@ fn evaluate(
     if persisted != after_reindex {
         return Err("reopen changed persisted query results".into());
     }
-    let ratio = |value: f64| (labeled > 0).then(|| value / labeled as f64);
+    let ratio = |value: f64| (labeled > 0).then_some(value / labeled as f64);
     Ok(
         json!({"model":model,"documents":sources.len(),"chunks":rows.len(),"dimensions":dim,
         "queries":queries.len(),"labeled_queries":labeled,"batch_size":batch_size,
         "initial_chunks":initial.len(),"incremental_chunks":added.len(),
         "initial_ingest_seconds":initial_ingest_seconds,"initial_build_and_query_ms":initial_build_ms,
         "incremental_ingest_ms":incremental_ingest_ms,"reopen_incremental_refresh_and_query_ms":reopen_incremental_refresh_ms,
-        "ann_recall_at_10":(reference > 0).then(|| recalled as f64 / reference as f64),
+        "ann_recall_at_10":(reference > 0).then_some(recalled as f64 / reference as f64),
         "semantic_document_hit_rate_at_5":ratio(semantic_hits as f64),"semantic_document_mrr_at_5":ratio(semantic_mrr),
         "exact_document_hit_rate_at_5":ratio(exact_hits as f64),"exact_document_mrr_at_5":ratio(exact_mrr),
         "bm25_document_hit_rate_at_5":ratio(keyword_hits as f64),"bm25_document_mrr_at_5":ratio(keyword_mrr),
